@@ -60,8 +60,9 @@ FIREBASE_API_KEY = os.environ.get("FIREBASE_API_KEY", "")
 NODE_PATH = os.environ.get("NODE_PATH", "/monitoring/cabai_01")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else os.getcwd()
-MODEL_PATH = os.path.join(BASE_DIR, "fusashield_mobilenetv2.keras")
+MODEL_PATH = os.path.join(BASE_DIR, "fusashield_mobilenetv2_daun.keras")
 LABELS_PATH = os.path.join(BASE_DIR, "class_names.json")
+WILT_CLASS = "Daun Layu"
 
 EXT_GAMBAR = (".jpg", ".jpeg", ".png", ".webp", ".bmp")
 
@@ -163,6 +164,13 @@ print("[INFO] Memuat model CNN MobileNetV2 (.keras)...")
 model = keras.models.load_model(MODEL_PATH, compile=False)
 with open(LABELS_PATH, "r") as f:
     class_names = json.load(f)
+if len(class_names) != model.output_shape[-1]:
+    raise ValueError(
+        f"Jumlah class di {LABELS_PATH} ({len(class_names)}) tidak sesuai "
+        f"dengan output model ({model.output_shape[-1]})."
+    )
+if WILT_CLASS not in class_names:
+    raise ValueError(f"Class wajib '{WILT_CLASS}' tidak ditemukan di {LABELS_PATH}.")
 print(f"[INFO] Model MobileNetV2 siap digunakan! ({len(class_names)} kelas: {class_names})")
 
 # Path state lokal persisten untuk deduplikasi gambar
@@ -278,6 +286,15 @@ def tingkat_dosis(dosis_ml):
     return "AMAN"
 
 
+def _pompa_diizinkan(sensor_valid, cnn_label, rekomendasi_fuzzy, cooldown_sisa):
+    return (
+        sensor_valid
+        and cnn_label == WILT_CLASS
+        and rekomendasi_fuzzy == "ON"
+        and cooldown_sisa <= 0
+    )
+
+
 def waktu_foto_epoch(info):
     """Waktu unggah foto (epoch detik): dari created_at, atau dari angka timestamp di nama file."""
     ca = info.get("created_at") or info.get("updated_at")
@@ -379,17 +396,8 @@ def analisis_citra_pil(pil_img):
     idx_max = int(np.argmax(probs))
     label = class_names[idx_max]
     conf = float(probs[idx_max] * 100.0)
-
-    idx_sehat = class_names.index("Healthy Leaf") if "Healthy Leaf" in class_names else 3
-    idx_klorosis = class_names.index("Nutrition Deficiency") if "Nutrition Deficiency" in class_names else 4
-
-    p_sehat = float(probs[idx_sehat])
-    p_klorosis = float(probs[idx_klorosis])
-
-    skor_gejala = ((1.0 - p_sehat) * 60.0) + (p_klorosis * 40.0)
-    skor_gejala = float(np.clip(skor_gejala, 0.0, 100.0))
-
-    return label, round(conf, 2), round(skor_gejala, 2)
+    skor_layu = round(conf, 2) if label == WILT_CLASS else None
+    return label, round(conf, 2), skor_layu
 
 
 def trapesium(x, a, b, c, d):
@@ -419,11 +427,15 @@ def hitung_fuzzy_dan_workflow(hst, rh_udara, soil_moisture, temperature, skor_cn
         "Optimal": trapesium(temperature, 22.0, 26.0, 30.0, 33.0),
         "Panas":   trapesium(temperature, 30.0, 33.0, 50.0, 50.0)
     }
-    mu_citra = {
-        "Ringan": trapesium(skor_cnn, 0.0, 0.0, 20.0, 40.0),
-        "Sedang": trapesium(skor_cnn, 20.0, 40.0, 60.0, 75.0),
-        "Berat":  trapesium(skor_cnn, 60.0, 75.0, 100.0, 100.0)
-    }
+    mu_citra = (
+        {
+            "Ringan": trapesium(skor_cnn, 0.0, 0.0, 20.0, 40.0),
+            "Sedang": trapesium(skor_cnn, 20.0, 40.0, 60.0, 75.0),
+            "Berat":  trapesium(skor_cnn, 60.0, 75.0, 100.0, 100.0)
+        }
+        if skor_cnn is not None
+        else {"Ringan": 0.0, "Sedang": 0.0, "Berat": 0.0}
+    )
 
     r_kritis = max(
         min(mu_rh["Tinggi"], mu_lembap["Basah"], mu_suhu["Optimal"], mu_citra["Berat"]),
@@ -606,7 +618,8 @@ def periksa_metadata_dan_analisis_citra():
         "baru": True,
         "processing_key": processing_key
     }
-    print(f"       -> CNN MobileNetV2: {label} ({conf}%) -> Skor Gejala: {skor}%")
+    skor_info = f"Skor CNN Daun Layu: {skor}%" if skor is not None else "Skor CNN tidak dipakai fuzzy"
+    print(f"       -> CNN MobileNetV2: {label} ({conf}%) -> {skor_info}")
     return True, True, processing_key
 
 
@@ -742,13 +755,13 @@ def evaluasi_iot(data_iot):
 # 6. REKOMENDASI AGRONOMI CLOUDFLARE WORKERS AI (XAI)
 # ==========================================================
 SARAN_PER_KELAS = {
-    "Healthy Leaf": "Daun terlihat sehat. Lanjutkan pemantauan rutin dan jaga drainase agar tanah tidak tergenang.",
-    "Nutrition Deficiency": "Gejala menguning/klorosis mengarah ke kekurangan hara atau gangguan serapan akar. "
-                            "Periksa jadwal pemupukan (N, Mg, Fe), pastikan drainase baik, dan amati apakah gejala menyebar dari daun bawah.",
-    "Bacterial Spot": "Buang daun bergejala berat, hindari percikan air ke daun, dan sanitasi alat. Hindari menyiram pada sore hari.",
-    "Cercospora Leaf Spot": "Kurangi kelembapan di sekitar tajuk (jarak tanam, pemangkasan), buang daun terinfeksi, dan hindari penyiraman dari atas.",
-    "Curl Virus": "Kendalikan serangga vektor (kutu kebul/thrips), cabut tanaman yang terinfeksi berat, dan pisahkan dari tanaman sehat.",
-    "White spot": "Buang daun bergejala, jaga sirkulasi udara, dan pantau penyebaran ke tanaman sekitar.",
+    "Bercak Bakteri": "Buang daun bergejala berat, hindari percikan air ke daun, dan sanitasi alat.",
+    "Bercak Daun Cercospora": "Kurangi kelembapan di sekitar tajuk, buang daun terinfeksi, dan hindari penyiraman dari atas.",
+    "Bercak Putih": "Buang daun bergejala, jaga sirkulasi udara, dan pantau penyebaran ke tanaman sekitar.",
+    "Daun Layu": "Periksa pangkal batang dan kondisi akar serta drainase; isolasi tanaman bergejala berat dan pantau penyebaran.",
+    "Daun Sehat": "Daun terlihat sehat. Lanjutkan pemantauan rutin dan jaga drainase agar tanah tidak tergenang.",
+    "Kekurangan Nutrisi": "Gejala menguning dapat mengarah ke kekurangan hara atau gangguan serapan akar. Periksa pemupukan dan drainase.",
+    "Virus Keriting Daun": "Pantau serangga vektor, pisahkan tanaman bergejala berat, dan periksa penyebaran gejala.",
 }
 
 
@@ -756,7 +769,12 @@ def rekomendasi_template(k):
     """Cadangan tanpa LLM: teks tetap dari kelas CNN + keputusan fuzzy."""
     saran = SARAN_PER_KELAS.get(k["cnn_label"], "Pantau kondisi tanaman dan lakukan pemeriksaan langsung di lahan.")
     label_tampilan = label_to_indonesian(k["cnn_label"])
-    return (f"Indikasi: {label_tampilan} (skor gejala {k['skor_gejala']}%, tingkat {k['tingkat']}). {saran} "
+    skor = (
+        f" (skor CNN daun layu {k['skor_gejala']}%)"
+        if k.get("skor_gejala") is not None
+        else ""
+    )
+    return (f"Indikasi: {label_tampilan}{skor}, tingkat {k['tingkat']}. {saran} "
             f"Pencegahan: hindari genangan, jaga aerasi tanah, dan pantau penyebaran gejala visual di lahan.")
 
 
@@ -769,7 +787,8 @@ PROMPT_SISTEM = (
     "dan Anda tidak boleh menyebut angka ml/cc selain yang diberikan. "
     "(2) Nyatakan temuan sebagai INDIKASI, bukan konfirmasi mutlak patogen Fusarium di laboratorium. "
     "(3) Analisis mikroklimat tanah dan udara secara ilmiah berdasarkan data riil telemetri sensor. "
-    "(4) Format Output: Maksimal 3 kalimat padat dalam Bahasa Indonesia ilmiah tanpa bullet points yang memuat: "
+    "(4) Class CNN selain Daun Layu hanya menjadi konteks saran; jangan menyarankan pompa aktif. "
+    "(5) Format Output: Maksimal 3 kalimat padat dalam Bahasa Indonesia ilmiah tanpa bullet points yang memuat: "
     "(1) korelasi mikroklimat & gejala visual CNN terhadap risiko patogen Fusarium oxysporum, "
     "(2) evaluasi kesesuaian dosis agen hayati Trichoderma, dan "
     "(3) satu tindakan perawatan fisik atau budidaya spesifik di lahan."
@@ -879,7 +898,12 @@ def cetak_ringkasan(c):
     print(g)
     umur = "umur tidak diketahui" if c["umur_jam"] is None else f"umur {c['umur_jam']:.1f} jam"
     print(f"| Foto        : {c['foto']}  ({umur})")
-    print(f"| CNN         : {c['label']} ({c['conf']}%)  ->  Skor Gejala {c['skor']}%")
+    skor_cnn = (
+        f"skor CNN daun layu {c['skor']}%"
+        if c["skor"] is not None
+        else "skor CNN tidak digunakan untuk fuzzy"
+    )
+    print(f"| CNN         : {c['label']} ({c['conf']}%)  ->  {skor_cnn}")
     print(f"| Status IoT  : {LABEL_STATUS_IOT[c['status_iot']]}")
     print(f"|   Suhu              : {c['nilai']['temperature']:>6.1f} C   [IoT]")
     print(f"|   Kelembapan tanah  : {c['nilai']['soil_moisture']:>6.1f} %   [IoT]")
@@ -962,16 +986,26 @@ def jalankan_pipeline_cloud(default_hst=41):
     dosis_ml, durasi_detik, rekomendasi, status_mitigasi, fase_hst = hitung_fuzzy_dan_workflow(
         hst_tanaman, rh_udara, soil_moisture, temperature, cnn["skor"]
     )
+    is_wilt_class = cnn["label"] == WILT_CLASS
+    if not is_wilt_class:
+        dosis_ml = 0.0
+        durasi_detik = 0.0
+        rekomendasi = "OFF"
+        status_mitigasi = "POMPA OFF (citra bukan kelas Daun Layu)"
     tingkat = tingkat_dosis(dosis_ml)
 
     # --- (5) KEPUTUSAN POMPA & COOLDOWN ---
     cooldown_detik = COOLDOWN_PER_TINGKAT.get(tingkat, 0) * SKALA_COOLDOWN
     sisa_cooldown = cooldown_detik - (sekarang - _waktu_pompa_terakhir)
-    menyalakan = (rekomendasi == "ON") and (sisa_cooldown <= 0)
+    menyalakan = _pompa_diizinkan(
+        iot["valid"], cnn["label"], rekomendasi, sisa_cooldown
+    )
     pump_cmd = "ON" if menyalakan else "OFF"
 
     if menyalakan:
         ket_pompa = f"PERINTAH DIKIRIM ke ESP32: {dosis_ml} ml / {durasi_detik} detik"
+    elif not is_wilt_class:
+        ket_pompa = "Tidak menyala: citra bukan kelas Daun Layu"
     elif rekomendasi == "ON":
         ket_pompa = f"DIKUNCI cooldown {tingkat} {cooldown_detik/3600:.1f} jam, sisa {int(sisa_cooldown)} detik"
     else:
@@ -988,7 +1022,7 @@ def jalankan_pipeline_cloud(default_hst=41):
         "status_mitigasi": status_mitigasi, "fase": fase_hst, "hst": hst_tanaman,
         "suhu_c": temperature, "kelembapan_tanah_persen": soil_moisture,
         "kelembapan_udara_persen": rh_udara, "status_iot": "AKTIF",
-        "mode_keputusan": "DATA_RIIL_IOT+CNN", "foto": cnn["path"],
+        "mode_keputusan": "DATA_RIIL_SENSOR+CNN_GATE", "foto": cnn["path"],
     }, foto_baru)
 
     cetak_ringkasan({
@@ -1024,7 +1058,7 @@ def jalankan_pipeline_cloud(default_hst=41):
         "foto_sumber": cnn["path"],
         "processing_key": cnn.get("processing_key"),
         "foto_umur_jam": None if umur_jam is None else round(umur_jam, 2),
-        "mode_keputusan": "DATA_RIIL_IOT+CNN",
+        "mode_keputusan": "DATA_RIIL_SENSOR+CNN_GATE",
         "tingkat_dosis": tingkat,
         "cooldown_jam": round(cooldown_detik / 3600.0, 2),
         "sisa_cooldown_detik": max(0, int(sisa_cooldown)) if rekomendasi == "ON" else 0,
